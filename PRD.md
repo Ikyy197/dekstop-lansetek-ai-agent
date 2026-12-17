@@ -1,0 +1,466 @@
+# PRD — Lensetek Edge AI Studio (Desktop)
+
+| | |
+|---|---|
+| **Produk** | Lensetek Edge AI Studio — Desktop (`lensetek_desktop`) |
+| **Repo** | `Ikyy197/dekstop-lansetek-ai-agent` |
+| **Platform** | Windows x64 (terverifikasi) · macOS & Linux: scaffold tersedia, belum diuji |
+| **Stack** | Flutter 3.41 / Dart 3.11 · Material 3 tema gelap · `llama-server` (llama.cpp) sidecar |
+| **Versi aplikasi** | 0.1.0+1 (`pubspec.yaml`) |
+| **Versi dokumen** | 2.0 — diperbarui 17 Des 2026 (audit ulang terhadap `lib/`) |
+| **Status** | Spike Opsi A selesai & terverifikasi di Windows; build release tersedia |
+
+> Dokumen ini menggantikan versi mobile (`mobile-lensetek-ai-agent`). Seluruh
+> isi diverifikasi langsung dari `lib/`, `tool/`, `test/`, dan
+> `windows/runner/`. Fitur yang belum ada ditandai **Belum diimplementasi**.
+
+---
+
+## 1. Visi Produk
+
+Aplikasi **desktop native** yang menjalankan asisten/agent AI otonom
+**sepenuhnya di mesin pengguna**: membaca dan menulis file di satu folder
+workspace, menjalankan perintah shell dengan izin pengguna, dan menjawab
+pertanyaan — semuanya di atas model GGUF 3B yang dilayani `llama-server`
+(llama.cpp) sebagai proses lokal.
+
+Tidak ada cloud, tidak ada biaya API, dan tidak ada runtime Python yang perlu
+dipasang pengguna. Data (percakapan, isi file, perintah) tidak pernah keluar
+dari komputer.
+
+> **Prinsip inti**: *Satu aplikasi native, otak tetap engine lokal yang sudah
+> terbukti, aksi file/shell selalu di bawah kendali pengguna.*
+
+**Diferensiasi vs harness lama / chatbot cloud:**
+
+- **Native window, bukan browser** — tidak perlu membuka `localhost:3000`,
+  tidak ada venv Python, tidak ada dua bahasa (Python + HTML/JS) di runtime.
+- **Agent yang benar-benar bekerja** — 6 tool workspace (baca, cari, tulis,
+  edit, hapus, `run_command`) dengan sandbox path dan persetujuan HITL.
+- **Cepat di kelas SLM** — token pertama 0,85–1,04 dtk pada mesin referensi
+  (gate < 3 dtk) untuk model 3B Q4_K_M.
+- **Ringan** — build release Windows 29,4 MB (tanpa bobot model; GGUF 1,80 GB
+  terpisah di disk).
+- **Bisa diuji tanpa GUI** — lapisan engine + agent bebas Flutter dan diuji
+  lewat `dart run tool/probe.dart`, di samping 10 unit test.
+
+**Catatan posisi produk:** desktop ini **belum** berperan sebagai host/server
+pairing untuk mobile (tidak ada Studio API, PIN/QR, WebSocket, atau daftar
+perangkat). Lihat §3.6.
+
+---
+
+## 2. Target Pengguna & Persona
+
+| Persona | Kebutuhan utama | Fitur kunci di desktop |
+|---|---|---|
+| **Pengguna workstation pribadi** | Asisten yang bisa mengubah file lokal tanpa data keluar | Chat + tool workspace + HITL |
+| **Developer / operator teknis** | Agent cepat untuk baca/ringkas/tulis file dan perintah shell di folder kerja | `read_file`, `write_or_edit_file`, `run_command`, log engine |
+| **Pengguna offline / lapangan** | Tetap produktif tanpa internet | Engine + model + tool 100% lokal setelah dipasang manual |
+| **Penguji / peneliti SLM** | Mengukur TTFT, boot, dan keandalan tool calling model 3B | Metrik TTFT/total di header · `tool/probe.dart` · log engine |
+
+---
+
+## 3. Ruang Lingkup Fitur
+
+### 3.1 Chat & Agent Loop (tab *Chat*) — inti produk · ✅
+
+- **Satu percakapan aktif** (tanpa daftar sesi/riwayat persisten). Riwayat
+  yang dikirim ke model (`_history`) disimpan di memori: maksimal **12 pesan**
+  (6 pasang), hanya ditambah bila giliran tidak dibatalkan dan ada teks
+  asisten; jawaban asisten dipotong **4000 karakter** sebelum disimpan.
+  (Catatan bug pemilihan teks: lihat §7 #13.)
+- **Streaming SSE** dari `POST http://127.0.0.1:<port>/v1/chat/completions`.
+  Teks asisten dirender sebagai markdown (blok kode, blockquote, selectable).
+- **Metrik di header** (`_MetricChip`, ikon `speed`): `TTFT <N> ms` muncul
+  setelah event pertama apa pun (`_lastFirstToken ??= elapsed` di loop event —
+  teks, fragmen `tool_calls`, atau error) dan diukur dari **potongan pertama
+  apa pun**. Nilai `total <X.X> s` (durasi giliran, desimal titik, mis.
+  `total 4.2 s`) baru ditambahkan setelah giliran selesai (`finally`). Chip
+  direset saat kirim berikutnya atau `clear()`.
+- **Tombol Stop** saat agent sibuk (`cancelActive()` menutup koneksi HTTP
+  aktif; pembatalan tidak ditampilkan sebagai error). **Percakapan baru**
+  menghapus percakapan + riwayat (nonaktif saat sibuk).
+- **Agent loop multi-langkah** (`AgentLoop`, port dari `cli-agent/agent.py`):
+  - System prompt ID/EN dengan 6 aturan kerja (termasuk aturan #6: `content`
+    file hanya berisi teks yang diminta, bukan system prompt).
+  - **Native tool calling wajib**: array `tools` skema OpenAI dikirim ke
+    `llama-server` (tanpa `--jinja` eksplisit — default llama-server);
+    hasilnya `delta.tool_calls` bertahap yang dirakit per `index`.
+  - Hasil tool dikirim balik sebagai pesan `role: "tool"` + `tool_call_id`.
+  - **Fallback parser teks** (`ToolCallParser`): tag `<tool_call>…</tool_call>`
+    atau objek JSON mentah `{name, arguments|parameters}` bila model tidak
+    mengeluarkan `tool_calls`.
+  - **Batas langkah** `maxSteps` (default 8, slider 1–12 di Settings). Bila
+    loop habis tanpa jawaban final → event error `Batas langkah (N) tercapai
+    tanpa jawaban final.` (kartu error merah).
+  - **Circuit breaker**: signature `nama:args` identik yang dipanggil
+    > 2 kali dalam satu giliran menghentikan loop dengan pesan error.
+  - Stop token: `<|im_end|>`, `<|endoftext|>`.
+  - Event `tool_start` diumumkan segera saat nama tool terdeteksi, sehingga
+    kartu tool muncul tanpa menunggu argumen selesai.
+- **Kartu tool** di chat: nama tool, argumen `key: nilai` (newline → ` ↵ `,
+  nilai dipotong 120 karakter + `…`, total argumen di-clip 400 karakter),
+  spinner 13 px saat menunggu hasil, ikon `check_circle_outline` saat selesai,
+  hasil dalam kotak mono tinggi maks. 240 px (di-clip 6000 karakter + penanda
+  sisa). **Kartu error** merah untuk kegagalan/penolakan/circuit breaker/batas
+  langkah. **Batasan pemetaan UI**: `ChatController` mencocokkan hasil dengan
+  entri tool terakhir (`lastTool`); alur dirancang untuk satu `tool_call` per
+  langkah. Bila model mengeluarkan beberapa `tool_call` dalam satu langkah,
+  entri dari event `tool_start` dapat tertinggal ber-spinner (lihat §7 #14).
+  Belum ada tombol lampiran, mikrofon, pemilih model di composer, atau daftar
+  sesi.
+- **Bahasa system prompt** bisa diganti `Bahasa Indonesia` / `English` di
+  Settings. Antarmuka sendiri hanya berbahasa Indonesia (belum ada i18n).
+
+### 3.2 Workspace Tools, Sandbox & HITL · ✅
+
+| Tool | Argumen | Perilaku / batas |
+|---|---|---|
+| `list_dir` | `path="."` | Daftar terurut: `[DIR ] nama/`, `[FILE] nama (ukuran)`; kosong → `(folder kosong)` |
+| `search_files` | `query`, `root_path="."` | Pencarian nama berbasis stack (DFS); maks. 60 hit / 2000 entri; lewati `.git`, `node_modules`, `build` |
+| `read_file` | `path`, `start_line=1`, `end_line=160` | Nomor baris 1-based; maks. 400 baris per panggilan; beri petunjuk sisa baris |
+| `write_or_edit_file` | `path`, `mode=write\|edit`, `content`, `target` | `write` membuat folder induk; `edit` = `replaceFirst(target→content)`, error bila `target` tidak ada |
+| `delete_file` | `path` | Hapus file (butuh persetujuan) |
+| `run_command` | `command`, `cwd="."` | `Process.run(runInShell)`; timeout **90 dtk**; keluaran `exit_code: N` + blok `--- stdout ---`/`--- stderr ---` (UTF-8 lossy), di-clip 8000 karakter; error/timeout dikembalikan sebagai teks |
+
+- **Sandbox workspace**: setiap path dinormalisasi secara string; path relatif
+  di-join ke root workspace; path absolut hanya boleh bila berada **di dalam**
+  root (cek prefix case-insensitive). Akses di luar workspace melempar
+  `Exception('Akses di luar workspace ditolak: <path>')` yang ditangkap
+  `execute()` menjadi `ERROR: Exception: Akses di luar workspace ditolak: <path>`.
+- **Human-in-the-Loop (HITL)**: `write_or_edit_file` (write/edit), `delete_file`,
+  dan `run_command` memanggil `confirm(description)` → dialog **"Persetujuan
+  diperlukan"** berisi pratinjau aksi (path/isi/perintah; pratinjau isi/target
+  dipotong 160 karakter, newline → ` ↵ `). **Auto-approve** default **mati**;
+  bisa diaktifkan di Settings. Bila `confirm == null` (handler tidak terpasang,
+  mis. layar Chat sudah dispose), aksi destruktif **ditolak** (fail-safe).
+  `autoApprove` melewati dialog tetapi **tidak** melewati safety guard.
+- **Safety guard** (regex, hanya `run_command`, dicek **sebelum** dialog HITL):
+  `format`/`format.com`, `diskpart`, `bcdedit`, `shutdown`, `del /s|/f|/q`,
+  `rd /s`, `rm -rf /`, `mkfs`, dan redirect ke drive letter
+  (`> C:\…` atau `> \\.\C:\…`). Perintah yang cocok ditolak dengan pesan
+  `DITOLAK: perintah terdeteksi berbahaya dan diblokir oleh safety guard.`
+- **Batasan yang diketahui**: regex bukan sandbox OS — perintah yang disetujui
+  berjalan dengan hak pengguna; sandbox path berbasis string (symlink/junction
+  di dalam workspace tidak di-resolve); timeout `run_command` 90 dtk tidak
+  membunuh proses anak yang masih berjalan; belum ada audit log persisten;
+  `delete_file` hanya untuk file (bukan folder); belum ada blokir jaringan.
+
+### 3.3 Engine Runtime & Model GGUF (tab *Models*) · ✅
+
+- **`llama-server` sebagai sidecar** — di-spawn via `Process.start` dengan
+  `workingDirectory: dirname(binary)` dan argumen (urut):
+  `--model <gguf> --host 127.0.0.1 --port <port> --ctx-size <ctx> --threads <n> --flash-attn auto --alias lensetek-local`.
+  Binary build 12675 (`1.0.0-dev`, commit c212d25ad) di mesin uji.
+- **Lifecycle**: `_start()` selalu membersihkan proses lama dulu
+  (`_stopInternal(updateStatus: false)`), lalu memvalidasi model & binary
+  sebelum memilih port. `ensureStarted()` idempoten (aman dipanggil paralel via
+  `_starting`); `restart()` = stop + start; `stop()` mematikan proses.
+  Di Windows: `taskkill /PID <pid> /T /F` (kill tree); OS lain: SIGTERM lalu
+  SIGKILL setelah 5 dtk. `AppLifecycleListener.onExitRequested` memanggil
+  `core.shutdown()` → `engine.dispose()` sehingga `llama-server` ikut berhenti
+  saat jendela ditutup.
+- **Status engine** (`EngineState`): `stopped`, `starting`, `ready`,
+  `stopping`, `error` (dengan `message`). Pesan error validasi:
+  `Model GGUF belum dipilih atau tidak ditemukan. Buka tab Models.` /
+  `Binary llama-server tidak ditemukan. Set path-nya di tab Models (atau letakkan di ./bin / ~/.lensetek-agent/bin).`
+  / `Gagal menjalankan llama-server: <error>`. Proses keluar tak terduga saat
+  status bukan `stopping` → ERROR `llama-server berhenti (exit N). Lihat log
+  engine.`; bila sudah keluar saat menunggu health → ERROR `llama-server
+  berhenti saat start. Periksa log engine.`; lewat 180 dtk → proses di-stop,
+  ERROR `Timeout 180 detik menunggu llama-server siap.` Health-check
+  `GET /health` tiap **350 ms** hingga **180 dtk** (timeout per cek 1 dtk);
+  HTTP 200 → READY `Siap` + log `[engine] siap di http://127.0.0.1:<port>`.
+- **Port**: `_findFreePort` mencoba `port..port+9` (default mulai **8081**),
+  lalu port ephemeral bila semuanya terpakai.
+- **Log engine**: baris stdout/stderr `llama-server` (plus baris perintah spawn
+  dan pesan engine) masuk ke `AppCore.logs` (maks. **400 baris**, urutan lama →
+  baru; engine juga menyimpan tail 200 baris yang tidak dipakai UI) dan
+  ditampilkan di `ExpansionTile` **Log engine (N baris)** sebagai kotak tinggi
+  220 px dengan `ListView(reverse: true)` — baris **terbaru di atas**,
+  `SelectableText` mono 11,5; kosong → `(belum ada log)`.
+- **Tidak ada auto-start** engine saat aplikasi dibuka — tidak ada pemanggilan
+  `ensureStarted()` di `main.dart`; pengguna menekan **Start engine**
+  (tombol di header Chat atau kartu Engine runtime Models).
+- **Discovery binary** (`EngineLocator.findBinary`, urut):
+  1. env `LENSETEK_LLAMA_SERVER`
+  2. folder executable aplikasi (`llama-server.exe` / `llama-server`)
+  3. `./bin/llama-server[.exe]`
+  4. `~/.lensetek-agent/bin/llama-server[.exe]`
+  5. `PATH`
+  Bisa dioverride manual lewat tombol **Pilih…** di kartu *Binary llama-server*.
+- **Discovery model** (`EngineLocator.findModels`, satu level per folder,
+  hanya file `.gguf` ≥ 1 MB): folder dari path model terpilih (bila ada),
+  `./models`, folder kerja (`./`), `<folder exe>/models`, `~/.lensetek-agent`.
+  Path dinormalisasi, dideduplikasi case-insensitive, diurutkan alfabetis
+  berdasarkan nama file. **Belum ada** env `LENSETEK_MODELS_DIR` di kode
+  (berbeda dari catatan README lama) dan **belum ada** unduhan model dari
+  Hugging Face. Daftar di UI diperbarui saat `AppCore.init()`, setelah
+  **Tambah .gguf**, dan lewat tombol **Pindai ulang** (`refreshModels()`).
+- **Nilai awal saat `SettingsStore.load()`** (prefs kosong): model default
+  dipilih otomatis dari hasil scan (utamakan nama yang mengandung `lensetek`
+  atau `edge-loop`, jika tidak ada → model pertama; jika daftar kosong →
+  `model_path` kosong); binary default = `EngineLocator.findBinary()` (bisa
+  kosong). Nilai yang sudah tersimpan di prefs selalu dipakai apa adanya.
+- **Pemilihan model**: klik baris model → `selectModel(path)` menyimpan
+  `model_path` (tidak me-restart engine yang sedang jalan; model baru berlaku
+  setelah Start/Restart). Baris terpilih di-highlight. Tombol **Tambah .gguf**
+  membuka file picker `.gguf` lalu menyimpan pilihan + memindai ulang daftar;
+  ikon **Buka folder** (`folder_open_outlined`) membuka folder induk file model
+  di Explorer/Finder/`xdg-open`. Tidak ada SnackBar untuk aksi ini.
+- **Parameter inference** (kartu *Parameter inference*):
+
+| Parameter | Default | Rentang / opsi |
+|---|---|---|
+| Port server | 8081 | input angka |
+| Context size (`--ctx-size`) | **8192** | 2048 / 4096 / 8192 / 16384 / 32768 |
+| Max token output | 512 | input angka |
+| Threads | **`recommendedThreads()`** dari `SettingsStore.load` (prefs kosong): `n ≤ 2 → n`; `3–8 → n−1`; `n > 8 → 8` — `n = Platform.numberOfProcessors`; mesin referensi 12 logical → **8**. (Konstruktor `AppSettings`/`EngineConfig` memakai 4.) | slider 1 … `Platform.numberOfProcessors` (mesin referensi 12) |
+| Temperature | **0,40** dari `SettingsStore.load` (prefs kosong); konstruktor `AppSettings`/`AgentConfig`/default `streamChat` 0,20 (lihat §7 #10) | slider 0,00–1,50 (30 divisi; langkah 0,05) |
+
+  Tombol **Simpan** (persist saja) dan **Simpan & restart engine** (simpan →
+  `restartEngine()`). Input `Port server`/`Max token output` yang bukan angka
+  memakai nilai settings lama. Saat menyimpan, kedua tombol nonaktif dan ikon
+  tombol restart menjadi spinner; sukses → SnackBar `Pengaturan disimpan.` /
+  `Pengaturan disimpan, engine direstart.` Catatan di UI (teks persis):
+  `Catatan: context 8192 + 3B Q4_K_M ≈ 2.5 GB RAM. Turunkan ke 4096 bila RAM < 8 GB.`
+  (estimasi, belum diukur formal).
+- **Backend komputasi**: aplikasi **tidak mengekspos pemilihan backend GPU**
+  (CUDA/Vulkan/ROCm/Metal/DirectML) — ia memakai binary `llama-server` yang
+  tersedia apa adanya dengan `--flash-attn auto`. Pengukuran dilakukan dengan
+  konfigurasi CPU 8 thread.
+
+### 3.4 Settings & Persistensi (tab *Settings*) · ✅
+
+- **Agent**: dropdown bahasa system prompt (ID/EN), slider `Max step` 1–12
+  (`N tool-call`), switch *Auto-approve aksi destruktif* (default nonaktif).
+  Ketiganya tersimpan otomatis.
+- **Workspace**: tombol **Buka** (buka folder di file manager OS; bila path
+  belum ada fallback ke `Directory.current`) dan **Ganti folder** (folder
+  picker native; simpan `workspace_path`; SnackBar `Workspace: <path>`).
+  Default: Windows `%USERPROFILE%\Documents\LensetekWorkspace`; OS lain
+  `$HOME/LensetekWorkspace` (fallback `./workspace`). Folder dibuat saat
+  `AppCore.init()` (error diabaikan). Path workspace yang tersimpan dipakai
+  `WorkspaceTools` mulai giliran berikutnya (tidak perlu restart engine).
+- **Tentang spike ini**: daftar cakupan — 5 item tercentang (engine sidecar,
+  chat streaming + markdown + TTFT, agent loop + parser ganda, 6 tool
+  workspace, HITL + safety guard) dan 2 item belum (RAG SQLite + embedding;
+  MCP/skills/plugin/voice/updater). **Versi aplikasi tidak ditampilkan** di
+  layar ini.
+- **Reset percakapan** (nonaktif saat sibuk).
+- **Persistensi** `shared_preferences` dengan 11 key:
+  `model_path`, `engine_binary`, `server_port`, `ctx_size`, `threads`,
+  `temperature`, `max_tokens`, `max_steps`, `language`, `auto_approve`,
+  `workspace_path`.
+- **Belum ada**: pilihan tema (hanya tema gelap), ganti bahasa UI, suara,
+  perangkat audio, notifikasi, dan info versi di UI.
+
+### 3.5 Tooling Headless & Pengujian · ✅
+
+- `dart run tool/probe.dart [path/model.gguf] [--math] [--agent]` — smoke test
+  tanpa build Flutter: pilih model otomatis (utamakan `lensetek`/`edge-loop`),
+  `EngineLocator.findBinary()`, spawn engine, ukur boot + TTFT chunk teks
+  (gate < 3000 ms hanya peringatan `PERINGATAN`), lalu hentikan engine.
+  `--math` mengganti prompt menjadi `Berapa hasil 1 + 15? Jawab singkat.`;
+  `--agent` menjalankan giliran agent (workspace temp, `autoApprove: true`,
+  `maxSteps: 4`, `maxTokens: 384`) dengan prompt membuat `hello.md`, lalu
+  **memeriksa keberadaan file** dan mencetak isinya (probe tidak meng-assert
+  isi file; verifikasi isi `Halo dari Lensetek` dilakukan manual saat uji).
+- 10 unit test (2 berkas): perakitan delta `tool_calls`, jawaban tanpa tool,
+  fallback parser, circuit breaker, sandbox path, safety guard, serta 4 test
+  parser. `flutter analyze`: 0 issue.
+
+### 3.6 Fitur yang Belum Diimplementasi (Roadmap) · ⏳
+
+Semua item berikut **tidak ada** di kode saat ini:
+
+| Area | Status | Catatan |
+|---|---|---|
+| Pairing / host mobile (Studio API, PIN/QR, WebSocket, daftar perangkat) | **Belum diimplementasi** | Desktop bukan server pairing |
+| Voice: STT/TTS/VAD, voice companion, pemilihan mikrofon | **Belum diimplementasi** | — |
+| Vision / OCR gambar, lampiran file di chat | **Belum diimplementasi** | Composer tidak punya tombol lampiran |
+| RAG lokal (SQLite + embedding hash), Vault terenkripsi | **Belum diimplementasi** | Disebut sebagai fase 3 di layar Settings |
+| Model Hub: katalog, unduhan resumable, verifikasi hash, preset RAM | **Belum diimplementasi** | Model harus sudah ada di disk |
+| MCP client, skills, plugin host | **Belum diimplementasi** | Disebut fase 2–5 |
+| Scribe, Study, Language Coach/Translator, Survival/Blackout | **Belum diimplementasi** | Tidak ada padanan di desktop |
+| System tray, shortcut global, drag-and-drop, multi-pane/split view | **Belum diimplementasi** | — |
+| Audit log persisten, enkripsi at-rest, sandbox level OS | **Belum diimplementasi** | Lihat batasan §3.2 |
+| Auto-update, installer/MSIX, code signing, single-instance lock | **Belum diimplementasi** | Distribusi masih folder `Release/` |
+| i18n UI, tema terang, onboarding | **Belum diimplementasi** | UI Indonesia, tema gelap |
+| Connector enterprise (Modbus/OPC-UA/HL7/DICOM, SQLCipher, RBAC, fleet OTA) | Sengaja tidak diport | — |
+
+---
+
+## 4. Arsitektur Teknis (ringkas)
+
+```
+┌─ UI (Flutter, Material 3, tema gelap) ─────────────────────────────────────┐
+│ app.dart  MaterialApp → LensetekApp → HomeShell                            │
+│   HomeShell: NavigationRail + VerticalDivider + Expanded(IndexedStack)     │
+│     features/chat/chat_screen.dart         ChatScreen + ChatController     │
+│     features/models/models_screen.dart     ModelsScreen                    │
+│     features/settings/settings_screen.dart SettingsScreen                  │
+│   ui/theme.dart  tema gelap · monoStyle · shortPath                        │
+│   windows/runner/main.cpp  judul window · 1200×760 → FitToWorkArea 92%     │
+└────────────────────────────────────────────────────────────────────────────┘
+                                   │ AnimatedBuilder(core)
+┌─ State & Controller ───────────────────────────────────────────────────────┐
+│ ChatController  entries · busy · TTFT/total · riwayat 12 · approvalHandler │
+│ AppCore         composition root: engine · chat · models · logs(≤400)      │
+│ SettingsStore   11 key shared_preferences · AppSettings                    │
+└────────────────────────────────────────────────────────────────────────────┘
+                                   │ AgentLoop.run(text, history) → Stream<AgentEvent>
+┌─ Agent Core (Dart, bebas Flutter) ─────────────────────────────────────────┐
+│ AgentLoop       prompt ID/EN (6 aturan) · maxSteps · circuit breaker       │
+│ ToolCallParser  fallback <tool_call>…</tool_call> / objek JSON mentah      │
+│ WorkspaceTools  6 tool (openAiTools) · sandbox path · safety guard · HITL  │
+│                 output clip 8000 char · run_command timeout 90 dtk         │
+└────────────────────────────────────────────────────────────────────────────┘
+                                   │ LlmEngine.streamChat() → Stream<ChatChunk>
+┌─ Engine Layer (Dart, bebas Flutter) ───────────────────────────────────────┐
+│ LlamaServerEngine  spawn · /health 350 ms (1 dtk/cek, 180 dtk) · SSE       │
+│                    taskkill /T /F (Windows) · SIGTERM→SIGKILL (OS lain)    │
+│ EngineConfig       argumen spawn · defaults · recommendedThreads()         │
+│ EngineLocator      auto-discovery binary llama-server & .gguf (≥ 1 MB)     │
+└────────────────────────────────────────────────────────────────────────────┘
+                                   │ HTTP 127.0.0.1:<port> OpenAI-compatible + SSE
+                                   ▼
+                   llama-server.exe (proses anak, llama.cpp build 12675)
+                     └─ GGUF lokal (mis. lensetek-edge-loop-3b-q4_k_m.gguf · 1,80 GB)
+```
+
+**Model & perangkat keras (terverifikasi di mesin referensi):**
+
+| Komponen | Nilai |
+|---|---|
+| Model referensi | `lensetek-edge-loop-3b-q4_k_m.gguf` — GGUF Q4_K_M, 1,80 GB (1.929.902.688 byte) |
+| Model lain | Semua `.gguf` ≥ 1 MB di folder pencarian bisa dipilih; belum diuji |
+| Context default | 8192 token (opsi 2048 / 4096 / 8192 / 16384 / 32768) |
+| Threads | 8 dipakai saat pengukuran; default `recommendedThreads()` = 8 di mesin referensi (12 logical processor) |
+| Port | 8081 (fallback 8082–8090, lalu ephemeral) |
+| Backend | Binary `llama-server` build 12675 (`1.0.0-dev`, commit c212d25ad) di mesin uji; argumen `--flash-attn auto`; tanpa pemilih GPU di aplikasi |
+| Mesin referensi | Windows 11 Home Single Language · Intel Core i5-1235U (10 core / 12 logical) · RAM 8 GB (7,7 GB terlihat OS) |
+| RAM | Estimasi UI ±2,5 GB untuk ctx 8192 + 3B Q4_K_M (belum diukur formal); RAM terpasang 8 GB |
+| Ukuran aplikasi | 29,4 MB (folder release Windows) |
+| Model suara/vision/embedding | Tidak ada |
+
+---
+
+## 5. Persyaratan Non-Fungsional
+
+| Aspek | Ketentuan |
+|---|---|
+| Privasi data | 100% lokal; koneksi HTTP hanya ke `127.0.0.1`; tanpa telemetri/cloud. Catatan: `run_command` yang disetujui pengguna dapat mengakses jaringan atas kehendak perintah/model |
+| Offline | Semua fitur inti (chat, tool, engine) bekerja tanpa internet; model & binary harus sudah tersedia di disk |
+| Kinerja | Gate TTFT < 3 dtk tercapai di mesin referensi (849–1.044 ms); boot 7,5–9,9 dtk; target laptop low-end **[TBD - perlu benchmark desktop]** |
+| Ketahanan | Health poll `GET /health` timeout 1 dtk tiap 350 ms hingga 180 dtk; **tidak ada timeout per-permintaan SSE** (durasi dibatasi `max_tokens`; pengguna bisa Stop); `run_command` timeout 90 dtk (future dibatalkan, proses anak belum tentu ikut mati); engine exit tak terduga → status ERROR; kill tree di Windows (`taskkill /T /F`) |
+| Keamanan | HITL default aktif; auto-approve opsional (tidak melewati safety guard); sandbox path workspace berbasis normalisasi string (symlink belum di-resolve); safety guard regex hanya di `run_command`; belum ada enkripsi at-rest, audit log persisten, atau sandbox level OS |
+| Bahasa | UI Indonesia; system prompt ID/EN; belum ada framework i18n |
+| Kompatibilitas | Windows x64 terverifikasi (Flutter 3.41, VS Build Tools C++ + Developer Mode untuk build); macOS/Linux scaffold ada, belum diuji |
+| Pengalaman pengguna | Tema gelap Material 3; teks hasil bisa diseleksi; kirim dengan Enter; umpan balik status engine/error/kartu tool real-time |
+| Packaging | Folder `build\windows\x64\runner\Release\` (exe + DLL + `data/`); belum ada installer |
+
+---
+
+## 6. Metrik Keberhasilan
+
+**Sudah terukur di mesin referensi (Windows 11, i5-1235U 8 thread, RAM 8 GB, 3B Q4_K_M, ctx 8192):**
+
+- ✅ Boot engine sampai READY: **7,5–9,9 dtk** (target < 10 dtk; README mencatat 7,5–8,2 dtk, rentang penuh di ANALISIS §1a).
+- ✅ TTFT potongan pertama: **849–1.044 ms** (gate < 3 dtk).
+- ✅ Throughput: **~12 tok/s**.
+- ✅ Native tool calling (`finish_reason: tool_calls`) pada model 3B.
+- ✅ Agent membuat `hello.md` dengan isi tepat `Halo dari Lensetek` (hasil uji probe + aplikasi dicatat manual; probe hanya meng-assert keberadaan file).
+- ✅ Build release Windows: **29,4 MB**, jendela terbuka dengan judul yang benar.
+- ✅ `flutter analyze`: 0 issue · `flutter test`: 10/10 lulus (6 test `agent_loop_test.dart` + 4 test `tool_call_parser_test.dart`).
+
+**Belum terverifikasi / target berikutnya:**
+
+- ⏳ Kestabilan multi-turn & sesi panjang (memory, kebocoran proses) — **[TBD - perlu benchmark desktop]**.
+- ⏳ Performa di laptop 4 core / RAM 8 GB — **[TBD - perlu benchmark desktop]**.
+- ⏳ Build & run di macOS dan Linux — **[TBD - belum diuji]**.
+- ⏳ Akurasi isi file (model 3B sesekali masih menyalin potongan system prompt) — **[TBD - uji lebih banyak skenario]**.
+- ⏳ Crash rate < 1% per sesi — **[TBD - butuh uji panjang; aplikasi tidak punya telemetri]**.
+
+---
+
+## 7. Engineering Notes (pelajaran nyata dari desktop)
+
+1. **Native tool calling wajib untuk model 3B.** Instruksi format tool di
+   system prompt diabaikan model; array `tools` skema OpenAI harus dikirim
+   agar llama-server menghasilkan `delta.tool_calls`. Parser teks
+   (`<tool_call>` / JSON mentah) hanya fallback.
+2. **Hasil tool harus dikirim sebagai `role: "tool"` + `tool_call_id`**,
+   bukan diselipkan ke `role: "user"`.
+3. **TTFT harus diukur dari potongan pertama apa pun** (termasuk fragmen
+   `tool_calls`). Model sering memanggil tool tanpa teks; mengukur dari teks
+   pertama membuat TTFT tampak ~50 dtk. Untuk UX, event `tool_start`
+   diumumkan begitu nama tool terdeteksi agar kartu tool langsung muncul.
+4. **Giliran tool bisa lambat** (hingga puluhan detik) bila model tidak
+   mengeluarkan stop token dan berhenti di `max_tokens` — dibatasi lewat
+   `max_tokens` dan tombol Stop; tidak ada timeout per-permintaan di klien SSE.
+5. **Model 3B bisa menyalin potongan system prompt ke `content` file.**
+   Mitigasi: aturan #6 di system prompt ("`content` hanya teks yang diminta")
+   dan suhu rendah. Masih mungkin terjadi sesekali — uji isi file hasil.
+6. **Ukuran jendela harus dipaskan setelah window dibuat.** Jendela dibuat
+   `1200×760` di origin `(40,40)`; `Win32Window::Create` mengalikan ukuran
+   dengan skala DPI (150%/RDP bisa membuat jendela lebih besar dari layar).
+   `FitToWorkArea()` di `windows/runner/main.cpp` lalu memakai `SetWindowPos`
+   dalam piksel fisik: 92% area kerja monitor, terpusat.
+7. **Kill tree di Windows.** `process.kill()` tidak cukup untuk proses anak;
+   gunakan `taskkill /PID <pid> /T /F`; OS lain SIGTERM + timeout 5 dtk
+   sebelum SIGKILL.
+8. **Build Windows butuh toolchain C++ + Developer Mode.** Workload
+   "Desktop development with C++" (VS 2022 Build Tools) dan symlink support
+   untuk `flutter pub get`. Tanpa itu, `dart run tool/probe.dart` dan
+   `flutter test` tetap bisa dijalankan.
+9. **`flutter_markdown` sudah discontinued di pub.dev** — untuk produksi
+   migrasikan ke `flutter_markdown_plus` (API kompatibel).
+10. **Inkonsistensi default temperature:** `SettingsStore.load()` memakai
+    fallback **0,4** untuk prefs kosong, sedangkan konstruktor
+    `AppSettings`/`AgentConfig` memakai **0,2**; default parameter
+    `LlmEngine.streamChat()` justru **0,4**. Pada instalasi baru, nilai efektif
+    yang dipakai chat adalah **0,4** sampai pengguna mengubahnya lewat slider
+    Models.
+11. **`LENSETEK_MODELS_DIR` belum dibaca kode** (hanya `LENSETEK_LLAMA_SERVER`
+    untuk binary); README lama masih menyebut env tersebut. Folder model yang
+    benar-benar dipindai ada di §3.3.
+12. **`toolSpecs` di `WorkspaceTools` tidak dipakai jalur runtime** (hanya
+    `openAiTools` yang dikirim ke model) — kandidat dibersihkan.
+13. **Bug pemilihan teks riwayat.** Di `ChatController.finally`, `finalText`
+    diambil oleh `_lastAssistantText()` yang memindai **semua** entri dari
+    belakang; bila giliran tertentu selesai tanpa teks asisten, pasangan
+    `_history` baru dapat memakai teks asisten dari giliran sebelumnya. Riwayat
+    juga hanya menyimpan teks akhir (bukan langkah tool). Kandidat perbaikan:
+    ambil teks hanya dari entri yang dibuat pada giliran berjalan.
+14. **Pemetaan kartu tool mengasumsikan satu `tool_call` per langkah.**
+    `ChatController` menyimpan `lastTool` dan mencocokkan `tool_call` dengan
+    `target.tool == event.tool`. Untuk beberapa `tool_call` dalam satu langkah
+    (dikirim `AgentLoop` setelah stream selesai), entri dari event `tool_start`
+    bisa tertinggal ber-spinner dan muncul entri duplikat. System prompt aturan
+    #3 meminta satu tool per giliran; kandidat perbaikan: petakan berdasarkan
+    `tool_call_id`/index, bukan nama tool terakhir.
+15. **`run_command` timeout tidak membunuh proses anak.** `.timeout(90 dtk)`
+    pada `Process.run(...)` hanya membatalkan future; proses yang masih berjalan
+    dapat terus hidup. Kandidat perbaikan: `Process.start` + kill tree saat
+    timeout.
+16. **Sandbox path berbasis normalisasi string.** `_resolve` tidak memanggil
+    `resolveSymbolicLinksSync`, jadi symlink/junction di dalam workspace belum
+    terdeteksi. Selain itu `Directory.current` bisa berbeda saat aplikasi
+    dijalankan dari shortcut/working directory lain — folder `./models` dan
+    `./bin` mengikuti working directory proses.
+
+---
+
+## 8. Roadmap
+
+| Fase | Isi | Status |
+|---|---|---|
+| **F0 — Spike (Opsi A)** | Flutter shell + engine sidecar + SSE chat + markdown + metrik TTFT + agent loop native tool calling + 6 tool workspace + HITL/safety guard + build Windows release | ✅ Selesai & terverifikasi |
+| **F1 — Core desktop** | Perbaikan bug §7 #13–#16 (riwayat, pemetaan multi `tool_call`, kill proses saat timeout, resolusi symlink), daftar sesi persisten (SQLite/JSON), fork/revert/rename, i18n UI, tema terang, info versi, single-instance, tray & shortcut, drag-and-drop file ke workspace, timeout per-request | 🔜 |
+| **F2 — Model Hub & Agent lanjutan** | Unduhan model resumable + verifikasi hash, preset RAM, MCP client (stdio), skills, plugin host, tampilan pemilih backend GPU | 🔜 |
+| **F3 — RAG lokal** | SQLite + embedding hash 256-dim, ingest dokumen (PDF/DOCX), Vault terenkripsi | 🔜 |
+| **F4 — Voice** | `sherpa_onnx` STT/TTS/VAD via Dart FFI, pemilihan perangkat audio, mode push-to-talk/barge-in | 🔜 |
+| **F5 — Distribusi** | Installer (MSIX/Inno Setup), auto-update, code signing, build & uji macOS/Linux, CI | 🔜 |
+| **F6 — Host mobile (opsional)** | Peran desktop sebagai server Studio API/PIN/WebSocket untuk mobile; **belum dirancang di repo ini** | 🔜 |

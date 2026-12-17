@@ -9,7 +9,7 @@ Ini adalah **spike Opsi A**: Flutter UI + Dart core, engine tetap binary
 
 | Metrik | Hasil |
 | --- | --- |
-| Boot engine (load model) | ~7,5–8,2 s |
+| Boot engine (load model) | ~7,5–9,9 s |
 | **TTFT (potongan pertama)** | **~0,9–1,0 s** |
 | Throughput | ~12 tok/s |
 | Native tool calling | ✅ `finish_reason: tool_calls` |
@@ -118,8 +118,10 @@ Urutan pencarian binary (`EngineLocator.findBinary`):
 4. `~/.lensetek-agent/bin/llama-server.exe`
 5. `PATH`
 
-Pencarian model GGUF (`EngineLocator.findModels`): `LENSETEK_MODELS_DIR`,
-`./models`, `~/.lensetek-agent`, dan folder model yang dipilih manual.
+Pencarian model GGUF (`EngineLocator.findModels`, satu level per folder,
+`.gguf` ≥ 1 MB): folder dari path model terpilih, `./models`, folder kerja
+(`./`), `<folder exe>/models`, dan `~/.lensetek-agent`. (Env
+`LENSETEK_MODELS_DIR` belum dibaca kode.)
 
 Default yang dipakai saat ini:
 
