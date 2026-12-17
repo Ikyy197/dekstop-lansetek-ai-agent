@@ -23,14 +23,14 @@ class AppSettings {
     this.engineBinary = '',
     this.port = 8081,
     this.ctxSize = 8192,
-    this.threads = EngineConfig.defaultThreads,
-    this.temperature = 0.2,
+    int? threads,
+    this.temperature = EngineConfig.defaultTemperature,
     this.maxTokens = 512,
     this.maxSteps = 8,
     this.language = 'id',
     this.autoApprove = false,
     this.workspacePath = '',
-  });
+  }) : threads = threads ?? EngineConfig.recommendedThreads();
 
   EngineConfig toEngineConfig() => EngineConfig(
         modelPath: modelPath,
@@ -72,7 +72,7 @@ class SettingsStore {
       port: prefs.getInt(_kPort) ?? 8081,
       ctxSize: prefs.getInt(_kCtx) ?? 8192,
       threads: prefs.getInt(_kThreads) ?? EngineConfig.recommendedThreads(),
-      temperature: prefs.getDouble(_kTemperature) ?? 0.4,
+      temperature: prefs.getDouble(_kTemperature) ?? EngineConfig.defaultTemperature,
       maxTokens: prefs.getInt(_kMaxTokens) ?? 512,
       maxSteps: prefs.getInt(_kMaxSteps) ?? 8,
       language: prefs.getString(_kLanguage) ?? 'id',

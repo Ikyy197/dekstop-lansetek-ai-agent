@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lensetek_desktop/core/agent/agent_loop.dart';
 import 'package:lensetek_desktop/core/agent/workspace_tools.dart';
+import 'package:lensetek_desktop/core/engine/engine_config.dart';
 import 'package:lensetek_desktop/core/engine/llm_engine.dart';
 
 /// Engine palsu: mengembalikan skrip chunk per giliran sehingga agent loop
@@ -36,7 +37,7 @@ class FakeEngine implements LlmEngine {
   @override
   Stream<ChatChunk> streamChat(
     List<Map<String, dynamic>> messages, {
-    double temperature = 0.4,
+    double temperature = EngineConfig.defaultTemperature,
     int maxTokens = 512,
     List<String> stop = const <String>[],
     List<Map<String, dynamic>> tools = const <Map<String, dynamic>>[],
@@ -121,6 +122,56 @@ void main() {
     final toolMessage = second.firstWhere((m) => m['role'] == 'tool');
     expect(toolMessage['tool_call_id'], 'call_1');
     expect(engine.requests.first.first['role'], 'system');
+  });
+
+  test('mendukung beberapa tool_call dalam satu langkah dengan callId stabil', () async {
+    Directory('${workspace.path}/sub').createSync();
+    final engine = FakeEngine(<List<ChatChunk>>[
+      <ChatChunk>[
+        const ChatChunk(
+          toolCall: ToolCallDelta(index: 0, id: 'call_0', name: 'list_dir'),
+        ),
+        const ChatChunk(
+          toolCall: ToolCallDelta(index: 0, arguments: '{"path":"."}'),
+        ),
+        const ChatChunk(
+          toolCall: ToolCallDelta(index: 1, id: 'call_1', name: 'list_dir'),
+        ),
+        const ChatChunk(
+          toolCall: ToolCallDelta(index: 1, arguments: '{"path":"sub"}'),
+        ),
+      ],
+      <ChatChunk>[const ChatChunk(text: 'Selesai.')],
+    ]);
+
+    final agent = AgentLoop(
+      engine: engine,
+      tools: WorkspaceTools(workspaceRoot: workspace.path, autoApprove: true),
+      config: const AgentConfig(maxSteps: 3),
+    );
+
+    final starts = <String?>[];
+    final calls = <AgentEvent>[];
+    final results = <AgentEvent>[];
+    await for (final event in agent.run('Cek folder')) {
+      if (event.type == 'tool_start') starts.add(event.callId);
+      if (event.type == 'tool_call') calls.add(event);
+      if (event.type == 'tool_result') results.add(event);
+    }
+
+    expect(starts, <String>['call_0', 'call_1']);
+    expect(calls.map((e) => e.callId).toList(), <String>['call_0', 'call_1']);
+    expect(results.map((e) => e.callId).toList(), <String>['call_0', 'call_1']);
+    expect(calls.map((e) => e.args?['path']).toList(), <String>['.', 'sub']);
+
+    final second = engine.requests[1];
+    final assistant = second.firstWhere((m) => m['role'] == 'assistant');
+    expect(assistant['tool_calls'] as List, hasLength(2));
+    final toolMessages = second.where((m) => m['role'] == 'tool').toList();
+    expect(
+      toolMessages.map((m) => m['tool_call_id']).toList(),
+      <String>['call_0', 'call_1'],
+    );
   });
 
   test('berhenti tanpa tool saat model menjawab langsung', () async {

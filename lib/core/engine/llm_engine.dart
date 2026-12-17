@@ -76,8 +76,8 @@ abstract class LlmEngine {
   /// Stream respons asisten.
   ///
   /// [tools] memakai skema OpenAI (`[{"type":"function","function":{...}}]`).
-  /// llama-server dengan `--jinja` (default) akan mengubahnya menjadi
-  /// tool call native sesuai chat template model.
+  /// `llama-server` mengubahnya menjadi tool call native lewat chat template
+  /// model (spawn tidak mengoper `--jinja` secara eksplisit).
   Stream<ChatChunk> streamChat(
     List<Map<String, dynamic>> messages, {
     double temperature,

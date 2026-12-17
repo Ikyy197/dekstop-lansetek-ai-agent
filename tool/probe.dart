@@ -94,7 +94,7 @@ Future<bool> _runCompletion(LlamaServerEngine engine, Set<String> flags) async {
 
   await for (final chunk in engine.streamChat(
     messages,
-    temperature: 0.4,
+    temperature: EngineConfig.defaultTemperature,
     maxTokens: 160,
     stop: const <String>['<|im_end|>'],
   )) {

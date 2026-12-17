@@ -81,6 +81,7 @@ class ChatController extends ChangeNotifier {
     _lastFirstToken = null;
     _lastTurn = null;
 
+    final turnStartIndex = entries.length;
     entries.add(ChatEntry.user(text));
     notifyListeners();
 
@@ -103,7 +104,33 @@ class ChatController extends ChangeNotifier {
 
     final stopwatch = Stopwatch()..start();
     ChatEntry? current;
-    ChatEntry? lastTool;
+    final toolsByCallId = <String, ChatEntry>{};
+
+    void resolvePendingTools(String message) {
+      for (var i = turnStartIndex; i < entries.length; i++) {
+        final entry = entries[i];
+        if (entry.role == ChatRole.tool && entry.result == null) {
+          entry.result = message;
+        }
+      }
+      toolsByCallId.clear();
+    }
+
+    ChatEntry? findPendingTool(String? callId, String? tool) {
+      if (callId != null) {
+        final byId = toolsByCallId[callId];
+        if (byId != null) return byId;
+      }
+      for (var i = entries.length - 1; i >= turnStartIndex; i--) {
+        final entry = entries[i];
+        if (entry.role == ChatRole.tool &&
+            entry.result == null &&
+            (tool == null || entry.tool == tool)) {
+          return entry;
+        }
+      }
+      return null;
+    }
 
     try {
       await for (final event
@@ -134,14 +161,26 @@ class ChatController extends ChangeNotifier {
               if (cleaned.isEmpty) entries.remove(current);
             }
             current = null;
-            lastTool = ChatEntry.toolCall(event.tool ?? 'tool', const <String, dynamic>{});
-            entries.add(lastTool);
+            final entry = ChatEntry.toolCall(
+              event.tool ?? 'tool',
+              const <String, dynamic>{},
+            );
+            entries.add(entry);
+            final callId = event.callId;
+            if (callId != null && callId.isNotEmpty) {
+              toolsByCallId[callId] = entry;
+            }
 
           case 'tool_call':
             final callArgs = event.args ?? const <String, dynamic>{};
-            final target = lastTool;
-            if (target != null && target.tool == event.tool) {
+            final callId = event.callId;
+            var target = callId == null ? null : toolsByCallId[callId];
+            target ??= findPendingTool(callId, event.tool);
+            if (target != null) {
               target.args = callArgs;
+              if (callId != null && callId.isNotEmpty) {
+                toolsByCallId[callId] = target;
+              }
             } else {
               if (current != null) {
                 final cleaned = ToolCallParser.strip(current.content);
@@ -150,26 +189,39 @@ class ChatController extends ChangeNotifier {
                 if (cleaned.isEmpty) entries.remove(current);
               }
               current = null;
-              lastTool = ChatEntry.toolCall(event.tool ?? 'tool', callArgs);
-              entries.add(lastTool);
+              final created = ChatEntry.toolCall(
+                event.tool ?? 'tool',
+                callArgs,
+              );
+              entries.add(created);
+              if (callId != null && callId.isNotEmpty) {
+                toolsByCallId[callId] = created;
+              }
             }
 
           case 'tool_result':
-            final target = lastTool;
-            if (target != null) target.result = event.content ?? '';
-            lastTool = null;
+            final callId = event.callId;
+            final target = (callId == null ? null : toolsByCallId.remove(callId)) ??
+                findPendingTool(null, event.tool);
+            if (target != null) {
+              target.result = event.content ?? '';
+              toolsByCallId.removeWhere((_, entry) => identical(entry, target));
+            }
 
           case 'error':
             if (current != null) current.streaming = false;
             current = null;
-            _lastError = event.content;
-            entries.add(ChatEntry.error(event.content ?? 'Terjadi kesalahan.'));
+            final message = event.content ?? 'Terjadi kesalahan.';
+            _lastError = message;
+            entries.add(ChatEntry.error(message));
+            resolvePendingTools('ERROR: $message');
         }
         notifyListeners();
       }
     } catch (error) {
       final message = error.toString();
       if (current != null) current.streaming = false;
+      resolvePendingTools('ERROR: $message');
       if (!_cancelled) {
         _lastError = message;
         entries.add(ChatEntry.error(message));
@@ -178,9 +230,12 @@ class ChatController extends ChangeNotifier {
       stopwatch.stop();
       _lastTurn = stopwatch.elapsed;
       if (current != null) current.streaming = false;
+      resolvePendingTools(
+        _cancelled ? 'Dibatalkan.' : 'ERROR: tidak ada hasil tool.',
+      );
 
       if (!_cancelled) {
-        final finalText = _lastAssistantText();
+        final finalText = _lastAssistantTextFrom(turnStartIndex);
         if (finalText.isNotEmpty) {
           _history.add(<String, dynamic>{'role': 'user', 'content': text});
           _history.add(<String, dynamic>{
@@ -215,8 +270,10 @@ class ChatController extends ChangeNotifier {
     notifyListeners();
   }
 
-  String _lastAssistantText() {
-    for (var i = entries.length - 1; i >= 0; i--) {
+  /// Teks asisten terakhir yang dibuat pada giliran mulai [fromIndex] saja,
+  /// sehingga jawaban giliran lama tidak pernah terpasang ke pesan user baru.
+  String _lastAssistantTextFrom(int fromIndex) {
+    for (var i = entries.length - 1; i >= fromIndex && i >= 0; i--) {
       final entry = entries[i];
       if (entry.role == ChatRole.assistant && entry.content.trim().isNotEmpty) {
         return entry.content.trim();

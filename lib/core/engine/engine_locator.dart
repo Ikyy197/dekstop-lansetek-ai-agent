@@ -21,6 +21,7 @@ class EngineLocator {
     return <String>[
       if (envPath.isNotEmpty) envPath,
       p.join(exeDir, executableName),
+      p.join(exeDir, 'bin', executableName),
       p.join(Directory.current.path, 'bin', executableName),
       if (_home.isNotEmpty) p.join(_home, '.lensetek-agent', 'bin', executableName),
     ];
@@ -47,21 +48,34 @@ class EngineLocator {
     return null;
   }
 
-  static List<String> modelDirs({List<String> extra = const []}) {
+  static List<String> modelDirs({
+    List<String> extra = const [],
+    String? modelsDirEnv,
+  }) {
+    final envDir =
+        (modelsDirEnv ?? Platform.environment['LENSETEK_MODELS_DIR'] ?? '').trim();
+    final exeDir = p.dirname(Platform.resolvedExecutable);
     final dirs = <String>{
-      ...extra.where((d) => d.trim().isNotEmpty),
+      if (envDir.isNotEmpty) p.normalize(p.absolute(envDir)),
+      ...extra
+          .map((d) => d.trim())
+          .where((d) => d.isNotEmpty)
+          .map((d) => p.normalize(p.absolute(d))),
       p.join(Directory.current.path, 'models'),
       Directory.current.path,
-      p.join(p.dirname(Platform.resolvedExecutable), 'models'),
+      p.join(exeDir, 'models'),
       if (_home.isNotEmpty) p.join(_home, '.lensetek-agent'),
     }.toList();
     return dirs;
   }
 
   /// Memindai `.gguf` satu level di tiap direktori kandidat (cukup cepat).
-  static List<ModelInfo> findModels({List<String> extra = const []}) {
+  static List<ModelInfo> findModels({
+    List<String> extra = const [],
+    String? modelsDirEnv,
+  }) {
     final found = <String, ModelInfo>{};
-    for (final dir in modelDirs(extra: extra)) {
+    for (final dir in modelDirs(extra: extra, modelsDirEnv: modelsDirEnv)) {
       final directory = Directory(dir);
       if (!directory.existsSync()) continue;
       List<FileSystemEntity> entries;

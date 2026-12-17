@@ -15,6 +15,7 @@ class WorkspaceTools {
     required this.workspaceRoot,
     this.confirm,
     this.autoApprove = false,
+    this.commandTimeout = const Duration(seconds: 90),
   });
 
   final String workspaceRoot;
@@ -22,6 +23,7 @@ class WorkspaceTools {
   /// Callback persetujuan (menampilkan dialog di UI). Null = tolak aksi destruktif.
   final Future<bool> Function(String description)? confirm;
   final bool autoApprove;
+  final Duration commandTimeout;
 
   static const int _maxOutputChars = 8000;
   static const int _maxReadLines = 400;
@@ -41,16 +43,95 @@ class WorkspaceTools {
 
   String _resolve(String raw) {
     final cleaned = raw.trim().replaceAll('"', '');
-    final joined = p.isAbsolute(cleaned)
-        ? p.normalize(cleaned)
-        : p.normalize(p.join(workspaceRoot, cleaned));
-    final root = p.normalize(workspaceRoot);
-    final inside = joined == root ||
-        joined.toLowerCase().startsWith('${root.toLowerCase()}${p.separator}');
-    if (!inside) {
+    final rootLex = p.normalize(p.absolute(workspaceRoot));
+    final joinedLex = p.normalize(
+      p.isAbsolute(cleaned) ? cleaned : p.join(rootLex, cleaned),
+    );
+    if (!_isWithin(joinedLex, rootLex)) {
       throw Exception('Akses di luar workspace ditolak: $raw');
     }
-    return joined;
+
+    // Cek ulang setelah symlink/junction di-resolve: link di dalam workspace
+    // yang menunjuk ke luar (termasuk link menggantung) harus tetap ditolak.
+    final realRoot = _resolveRealPath(rootLex);
+    final realTarget = _resolveRealPath(joinedLex);
+    if (!_isWithin(realTarget, realRoot)) {
+      throw Exception('Akses di luar workspace ditolak: $raw');
+    }
+    return joinedLex;
+  }
+
+  static bool _isWithin(String path, String root) {
+    final normalizedPath = p.normalize(path);
+    final normalizedRoot = p.normalize(root);
+    final sep = p.separator;
+    final rootPrefix =
+        normalizedRoot.endsWith(sep) ? normalizedRoot : '$normalizedRoot$sep';
+    if (Platform.isWindows) {
+      final lowerPath = normalizedPath.toLowerCase();
+      final lowerRoot = normalizedRoot.toLowerCase();
+      final lowerPrefix = rootPrefix.toLowerCase();
+      return lowerPath == lowerRoot || lowerPath.startsWith(lowerPrefix);
+    }
+    return normalizedPath == normalizedRoot ||
+        normalizedPath.startsWith(rootPrefix);
+  }
+
+  /// Resolve symlink/junction pada bagian path yang ada, lalu sambungkan sisa
+  /// komponen yang belum ada. Link menggantung di-resolve lewat targetnya.
+  static String _resolveRealPath(String path, [int depth = 0]) {
+    final absolute = p.normalize(p.absolute(path));
+    if (depth > 40) return absolute;
+
+    final tail = <String>[];
+    var current = absolute;
+    while (true) {
+      final type = FileSystemEntity.typeSync(current, followLinks: false);
+      if (type == FileSystemEntityType.link) {
+        String target;
+        try {
+          target = Link(current).targetSync();
+        } catch (_) {
+          return p.normalize(p.joinAll(<String>[current, ...tail.reversed]));
+        }
+        target = _cleanWindowsPrefix(target);
+        final resolvedTarget = p.isAbsolute(target)
+            ? target
+            : p.join(p.dirname(current), target);
+        return p.normalize(p.joinAll(<String>[
+          _resolveRealPath(p.normalize(resolvedTarget), depth + 1),
+          ...tail.reversed,
+        ]));
+      }
+      if (type != FileSystemEntityType.notFound) {
+        try {
+          final resolved = type == FileSystemEntityType.directory
+              ? Directory(current).resolveSymbolicLinksSync()
+              : File(current).resolveSymbolicLinksSync();
+          final clean = _cleanWindowsPrefix(resolved);
+          return p.normalize(p.joinAll(<String>[clean, ...tail.reversed]));
+        } catch (_) {
+          // Coba parent terdekat.
+        }
+      }
+      final parent = p.dirname(current);
+      if (parent == current) {
+        return p.normalize(p.joinAll(<String>[current, ...tail.reversed]));
+      }
+      tail.add(p.basename(current));
+      current = parent;
+    }
+  }
+
+  static String _cleanWindowsPrefix(String value) {
+    if (!Platform.isWindows) return value;
+    if (value.startsWith('\\\\?\\UNC\\')) {
+      return '\\\\${value.substring(8)}';
+    }
+    if (value.startsWith('\\\\?\\') || value.startsWith('\\??\\')) {
+      return value.substring(4);
+    }
+    return value;
   }
 
   Future<bool> _ask(String description) async {
@@ -193,33 +274,87 @@ class WorkspaceTools {
     final allowed = await _ask('Menjalankan perintah:\n$trimmed\n\nDi: ${workingDir.path}');
     if (!allowed) return 'DITOLAK: pengguna tidak menyetujui eksekusi perintah.';
 
+    final timeoutLabel = commandTimeout.inMilliseconds % 1000 == 0
+        ? '${commandTimeout.inSeconds} detik'
+        : '${commandTimeout.inMilliseconds} ms';
+    Process process;
     try {
-      final result = await Process.run(
+      process = await Process.start(
         trimmed,
-        <String>[],
+        const <String>[],
         runInShell: true,
         workingDirectory: workingDir.path,
-        stdoutEncoding: null,
-        stderrEncoding: null,
-      ).timeout(const Duration(seconds: 90));
-
-      final stdoutText = _decode(result.stdout);
-      final stderrText = _decode(result.stderr);
-      final buffer = StringBuffer('exit_code: ${result.exitCode}');
-      if (stdoutText.trim().isNotEmpty) {
-        buffer.write('\n--- stdout ---\n$stdoutText');
-      }
-      if (stderrText.trim().isNotEmpty) {
-        buffer.write('\n--- stderr ---\n$stderrText');
-      }
-      if (stdoutText.isEmpty && stderrText.isEmpty) {
-        buffer.write('\n(tidak ada output)');
-      }
-      return _clip(buffer.toString());
-    } on TimeoutException {
-      return 'ERROR: perintah timeout setelah 90 detik.';
+      );
     } catch (error) {
       return 'ERROR: gagal menjalankan perintah: $error';
+    }
+
+    final outFuture = process.stdout.fold<List<int>>(
+      <int>[],
+      (buffer, data) => buffer..addAll(data),
+    );
+    final errFuture = process.stderr.fold<List<int>>(
+      <int>[],
+      (buffer, data) => buffer..addAll(data),
+    );
+
+    int exitCode;
+    try {
+      exitCode = await process.exitCode.timeout(commandTimeout);
+    } on TimeoutException {
+      await _killProcessTree(process);
+      await Future.wait<List<int>>(<Future<List<int>>>[
+        outFuture.catchError((_) => <int>[]),
+        errFuture.catchError((_) => <int>[]),
+      ]).timeout(
+        const Duration(seconds: 5),
+        onTimeout: () => <List<int>>[<int>[], <int>[]],
+      );
+      return 'ERROR: perintah timeout setelah $timeoutLabel.';
+    }
+
+    final stdoutText = _decode(await outFuture);
+    final stderrText = _decode(await errFuture);
+    final buffer = StringBuffer('exit_code: $exitCode');
+    if (stdoutText.trim().isNotEmpty) {
+      buffer.write('\n--- stdout ---\n$stdoutText');
+    }
+    if (stderrText.trim().isNotEmpty) {
+      buffer.write('\n--- stderr ---\n$stderrText');
+    }
+    if (stdoutText.isEmpty && stderrText.isEmpty) {
+      buffer.write('\n(tidak ada output)');
+    }
+    return _clip(buffer.toString());
+  }
+
+  /// Kill seluruh process tree; di Windows `taskkill /T /F` membunuh shell
+  /// beserta anak proses yang menahan pipe/output.
+  static Future<void> _killProcessTree(Process process) async {
+    try {
+      if (Platform.isWindows) {
+        await Process.run('taskkill', <String>[
+          '/PID',
+          '${process.pid}',
+          '/T',
+          '/F',
+        ]);
+        return;
+      }
+      process.kill(ProcessSignal.sigterm);
+      await process.exitCode.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () {
+          process.kill(ProcessSignal.sigkill);
+          return -1;
+        },
+      );
+    } catch (_) {
+      try {
+        process.kill(ProcessSignal.sigkill);
+      } catch (_) {
+        // Proses mungkin sudah mati.
+      }
     }
   }
 
@@ -358,34 +493,6 @@ class WorkspaceTools {
       return 'ERROR: $error';
     }
   }
-
-  /// Daftar tool yang diumumkan ke model (format ringkas, hemat token).
-  List<Map<String, dynamic>> get toolSpecs => <Map<String, dynamic>>[
-        <String, dynamic>{
-          'name': 'list_dir',
-          'desc': 'Isi folder. args: {"path": "."}',
-        },
-        <String, dynamic>{
-          'name': 'search_files',
-          'desc': 'Cari file/folder berdasarkan nama. args: {"query": "...", "root_path": "."}',
-        },
-        <String, dynamic>{
-          'name': 'read_file',
-          'desc': 'Baca file dengan nomor baris. args: {"path": "...", "start_line": 1, "end_line": 160}',
-        },
-        <String, dynamic>{
-          'name': 'write_or_edit_file',
-          'desc': 'Tulis file (mode=write) atau ganti teks (mode=edit, target=teks lama). args: {"path": "...", "mode": "write|edit", "content": "...", "target": "..."}',
-        },
-        <String, dynamic>{
-          'name': 'run_command',
-          'desc': 'Jalankan perintah shell di workspace. args: {"command": "...", "cwd": "."}',
-        },
-        <String, dynamic>{
-          'name': 'delete_file',
-          'desc': 'Hapus file. args: {"path": "..."}',
-        },
-      ];
 
   // ----------------------------------------------------------------- helpers
 

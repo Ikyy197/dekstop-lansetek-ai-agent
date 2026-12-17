@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../engine/engine_config.dart';
 import '../engine/llm_engine.dart';
 import 'tool_call_parser.dart';
 import 'workspace_tools.dart';
@@ -16,7 +17,7 @@ class AgentConfig {
   const AgentConfig({
     this.maxSteps = 8,
     this.maxTokens = 512,
-    this.temperature = 0.2,
+    this.temperature = EngineConfig.defaultTemperature,
     this.language = AgentLanguage.id,
     this.loopBreakerLimit = 2,
   });
@@ -39,12 +40,22 @@ class AgentConfig {
 }
 
 class AgentEvent {
-  final String type; // assistant | tool_call | tool_result | error
+  final String type; // assistant | tool_start | tool_call | tool_result | error
   final String? content;
   final String? tool;
   final Map<String, dynamic>? args;
 
-  const AgentEvent(this.type, {this.content, this.tool, this.args});
+  /// ID stabil tool call (sama untuk tool_start, tool_call, tool_result)
+  /// agar UI dapat memasangkan kartu tool saat satu langkah berisi >1 call.
+  final String? callId;
+
+  const AgentEvent(
+    this.type, {
+    this.content,
+    this.tool,
+    this.args,
+    this.callId,
+  });
 }
 
 /// Port dari `LeanAgent.run_turn` (`cli-agent/agent.py`).
@@ -126,8 +137,17 @@ PEDOMAN KERJA
         }
         final delta = chunk.toolCall;
         if (delta != null) {
-          final builder = builders.putIfAbsent(delta.index, _ToolCallBuilder.new);
-          if (delta.id != null && delta.id!.isNotEmpty) builder.id = delta.id;
+          final builder = builders.putIfAbsent(
+            delta.index,
+            () => _ToolCallBuilder('call_${step}_${delta.index}'),
+          );
+          // ID dari server dipakai bila belum diumumkan; setelah tool_start
+          // dikirim, ID dibekukan agar cocok dengan tool_call/tool_result.
+          if (!announced.contains(delta.index) &&
+              delta.id != null &&
+              delta.id!.trim().isNotEmpty) {
+            builder.id = delta.id!.trim();
+          }
           if (delta.name != null && delta.name!.isNotEmpty) builder.name = delta.name!;
           if (delta.arguments != null) builder.arguments.write(delta.arguments);
 
@@ -135,7 +155,7 @@ PEDOMAN KERJA
           // menampilkan kartu tool tanpa menunggu seluruh argumen selesai
           // (model 3B bisa butuh puluhan detik untuk satu giliran).
           if (builder.name.isNotEmpty && announced.add(delta.index)) {
-            yield AgentEvent('tool_start', tool: builder.name);
+            yield AgentEvent('tool_start', tool: builder.name, callId: builder.id);
           }
         }
       }
@@ -151,6 +171,7 @@ PEDOMAN KERJA
       });
 
       for (final call in calls) {
+        final callId = call['id'] as String;
         final function = call['function'] as Map;
         final name = function['name'].toString();
         final args = _decodeArguments(function['arguments']);
@@ -166,13 +187,18 @@ PEDOMAN KERJA
           return;
         }
 
-        yield AgentEvent('tool_call', tool: name, args: args);
+        yield AgentEvent('tool_call', tool: name, args: args, callId: callId);
         final result = await tools.execute(name, args);
-        yield AgentEvent('tool_result', tool: name, content: result);
+        yield AgentEvent(
+          'tool_result',
+          tool: name,
+          content: result,
+          callId: callId,
+        );
 
         messages.add(<String, dynamic>{
           'role': 'tool',
-          'tool_call_id': call['id'],
+          'tool_call_id': callId,
           'content': result,
         });
       }
@@ -196,11 +222,12 @@ PEDOMAN KERJA
       final builder = builders[index]!;
       if (builder.name.isEmpty) continue;
       calls.add(<String, dynamic>{
-        'id': builder.id ?? 'call_${step}_$index',
+        'id': builder.id,
         'type': 'function',
         'function': <String, dynamic>{
           'name': builder.name,
-          'arguments': builder.arguments.isEmpty ? '{}' : builder.arguments.toString(),
+          'arguments':
+              builder.arguments.isEmpty ? '{}' : builder.arguments.toString(),
         },
       });
     }
@@ -240,7 +267,9 @@ PEDOMAN KERJA
 }
 
 class _ToolCallBuilder {
-  String? id;
+  _ToolCallBuilder(this.id);
+
+  String id;
   String name = '';
   final StringBuffer arguments = StringBuffer();
 }

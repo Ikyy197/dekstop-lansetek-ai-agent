@@ -15,13 +15,16 @@ class EngineConfig {
   final int ctxSize;
   final int threads;
 
-  const EngineConfig({
+  /// Satu-satunya default temperature untuk seluruh aplikasi.
+  static const double defaultTemperature = 0.4;
+
+  EngineConfig({
     required this.modelPath,
     this.binaryPath = '',
     this.port = 8081,
     this.ctxSize = 8192,
-    this.threads = 4,
-  });
+    int? threads,
+  }) : threads = threads ?? recommendedThreads();
 
   String get modelName => modelPath.isEmpty ? '(belum dipilih)' : p.basename(modelPath);
 
@@ -46,8 +49,6 @@ class EngineConfig {
       threads: threads ?? this.threads,
     );
   }
-
-  static const defaultThreads = 4;
 
   /// Jumlah thread yang wajar untuk mesin ini (maks 8 agar tidak rebutan CPU).
   static int recommendedThreads() {

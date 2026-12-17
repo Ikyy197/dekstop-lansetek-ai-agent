@@ -272,7 +272,7 @@ class LlamaServerEngine implements LlmEngine {
   @override
   Stream<ChatChunk> streamChat(
     List<Map<String, dynamic>> messages, {
-    double temperature = 0.4,
+    double temperature = EngineConfig.defaultTemperature,
     int maxTokens = 512,
     List<String> stop = const <String>[],
     List<Map<String, dynamic>> tools = const <Map<String, dynamic>>[],

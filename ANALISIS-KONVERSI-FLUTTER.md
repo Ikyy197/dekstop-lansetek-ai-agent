@@ -39,16 +39,18 @@ Spike di direktori ini sudah diimplementasikan dan diukur pada mesin ini
 | Agent membuat file dari instruksi | ✅ isi file tepat sesuai permintaan |
 | Sandbox path + safety guard perintah | ✅ unit test |
 | Circuit breaker tool berulang | ✅ unit test |
-| `flutter analyze` / `flutter test` | ✅ 0 issue / 10 test lulus |
+| `flutter analyze` / `flutter test` | ✅ 0 issue / 20 test lulus |
 | Build Windows (debug & release) | ✅ 29,4 MB |
 
 **Temuan penting yang mengubah rancangan:**
 
 1. Model 3B **tidak** memanggil tool bila hanya diberi instruksi format teks di
    system prompt. Tool harus dikirim sebagai array `tools` (skema OpenAI) agar
-   `llama-server --jinja` mengubahnya menjadi native tool calling. Ini berbeda
-   dari asumsi awal yang mengandalkan parsing tag `<tool_call>`; parser teks
-   kini hanya berfungsi sebagai fallback.
+   `llama-server` mengubahnya menjadi native tool calling lewat chat template
+   (spawn tidak mengoper `--jinja` secara eksplisit — build yang dipakai
+   mengaktifkannya secara default). Ini berbeda dari asumsi awal yang
+   mengandalkan parsing tag `<tool_call>`; parser teks kini hanya berfungsi
+   sebagai fallback.
 2. Hasil tool harus dikirim sebagai pesan `role: "tool"` + `tool_call_id`.
 3. TTFT wajib diukur dari potongan pertama (termasuk fragmen `tool_calls`),
    bukan dari token teks pertama.

@@ -579,6 +579,11 @@ stop() / engine.dispose():
   updateStatus → status STOPPED (message kosong)
 ```
 
+Discovery: `EngineLocator.findBinary()` → env `LENSETEK_LLAMA_SERVER`, folder aplikasi
+(`<exe>/llama-server.exe`, `<exe>/bin/…`), `./bin` (direktori kerja), `~/.lensetek-agent/bin`, `PATH`.
+`EngineLocator.findModels()` → env `LENSETEK_MODELS_DIR` (prioritas teratas), folder model
+terpilih, `./models`, folder kerja, `<folder exe>/models`, `~/.lensetek-agent` (`.gguf` ≥ 1 MB, satu level).
+
 ### 7.2 Satu giliran pengguna
 
 ```
@@ -586,7 +591,8 @@ Pengguna kirim teks (Enter / tombol Kirim; nonaktif bila model kosong atau sibuk
         │
         ▼
 ChatController.send(text): guard kosong / _busy / modelPath kosong
-  reset _cancelled, _lastError, _lastFirstToken, _lastTurn; entries += user; _busy = true
+  reset _cancelled, _lastError, _lastFirstToken, _lastTurn; turnStartIndex = entries.length
+  entries += user; _busy = true
   buat WorkspaceTools(workspaceRoot, autoApprove, confirm: approvalHandler)
   buat AgentLoop(engine, tools, AgentConfig(maxSteps, maxTokens, temperature, language))
   Stopwatch.start(); await for (event in agent.run(text, history: _history))
@@ -597,45 +603,52 @@ AgentLoop.run: messages = [system, ...history, user]; callCounts = {}
                tools: openAiTools)
       POST /v1/chat/completions {model: 'lensetek-local', messages, stream: true,
            temperature, max_tokens, cache_prompt: true, stop, tools}
-      SSE delta.content ───────────► yield assistant(teks)
+      SSE delta.content ──────────► yield assistant(teks)
       SSE delta.tool_calls[index] ─► rakit id / name / arguments per index;
-                                      nama pertama muncul → yield tool_start
+           id awal call_<step>_<index>, pakai delta.id sebelum tool_start diumumkan;
+           nama pertama muncul → yield tool_start(tool, callId)
     calls = _collectCalls(builders, step, text)
       (builder ber-name; bila kosong → fallback ToolCallParser.parse(text))
     ├─ calls kosong → return (jawaban final selesai)
     └─ ada calls → messages += {role: assistant, content: text|null, tool_calls: calls}
-         untuk tiap call:
+         untuk tiap call (urut index):
            signature 'nama:args.toString()'; count > 2 → yield error 'Circuit breaker: …' → return
-           yield tool_call → result = await tools.execute(name, args) → yield tool_result
+           yield tool_call(tool, args, callId) → result = await tools.execute(name, args)
+           → yield tool_result(tool, result, callId)
            messages += {role: tool, tool_call_id: call.id, content: result}
   (loop habis tanpa jawaban final) → yield error 'Batas langkah (N) tercapai tanpa jawaban final.'
         ▼
 WorkspaceTools.execute(name, args): try { switch(name) } catch (e) { return 'ERROR: $e' }
-  • _resolve(path): relatif → join(root); absolut → normalize; di luar root →
-       throw Exception('Akses di luar workspace ditolak: <raw>')
+  • _resolve(path): relatif → join(root); absolut → normalize; cek prefix root (case-insensitive)
+       di luar root → throw Exception('Akses di luar workspace ditolak: <raw>')
+       lalu resolve symlink/junction (termasuk link menggantung) + root; di luar root asli → throw
   • run_command: kosong → 'ERROR: perintah kosong.'; regex _blockedPatterns cocok →
        'DITOLAK: perintah terdeteksi berbahaya dan diblokir oleh safety guard.'
   • _ask(deskripsi): autoApprove → true; confirm == null → false; else dialog HITL (§5.1)
        tolak → 'DITOLAK: pengguna tidak menyetujui …'
-  • eksekusi tool; output di-_clip maks 8000 karakter; run_command via Process.run
-       runInShell, timeout 90 dtk, stdout/stderr biner di-decode UTF-8 lossy
+  • eksekusi tool; output di-_clip maks 8000 karakter; run_command via Process.start
+       (runInShell, workingDirectory: cwd); timeout 90 dtk → kill process tree
+       (Windows taskkill /PID /T /F; OS lain SIGTERM→SIGKILL); decode UTF-8 lossy
+       timeout → 'ERROR: perintah timeout setelah 90 detik.'
         ▼
-ChatController memetakan AgentEvent:
+ChatController memetakan AgentEvent (callId stabil per tool call):
   assistant   → buat/append ChatEntry.assistant (streaming) saat delta pertama
-  tool_start  → strip blok tool call dari bubble; entri tool baru (args {}) langsung tampil
-  tool_call   → isi args pada entri tool terakhir bila namanya cocok, else entri tool baru
-  tool_result → result pada entri tool terakhir
-  error       → ChatEntry.error (kartu merah); _lastError = pesan
+  tool_start  → strip blok tool call dari bubble; entri tool baru (args {}), toolsByCallId[callId]
+  tool_call   → isi args pada entri toolsByCallId[callId]; fallback cari entri tool tertunda
+  tool_result → result pada entri callId (fallback entri tool tertunda cocok nama), hapus dari peta
+  error       → ChatEntry.error (kartu merah); _lastError = pesan; resolve semua tool tertunda
   (tiap event: _lastFirstToken ??= stopwatch.elapsed bila belum ada; notifyListeners)
 finally: stopwatch.stop(); _lastTurn = elapsed; _busy = false
-  bila !_cancelled & ada teks asisten: _history += {user, assistant(≤ 4000 char)};
+  resolvePendingTools(_cancelled ? 'Dibatalkan.' : 'ERROR: tidak ada hasil tool.')
+  bila !_cancelled: finalText = _lastAssistantTextFrom(turnStartIndex) (hanya giliran ini);
+  bila finalText non-kosong: _history += {user, assistant(≤ 4000 char)};
   buang pasangan tertua sampai _history.length <= 12; notifyListeners
 ```
 
-Catatan pemetaan: `ChatController` mencocokkan `tool_call`/`tool_result` dengan entri tool
-terakhir (`lastTool`). Alur dirancang untuk satu `tool_call` per langkah (aturan #3 system
-prompt); bila model mengeluarkan beberapa `tool_call` dalam satu langkah, entri dari
-`tool_start` dapat tertinggal ber-spinner (lihat PRD §7).
+Catatan pemetaan: `ChatController` mencocokkan `tool_call`/`tool_result` lewat `callId`
+(`toolsByCallId`, fallback entri tool tertunda berdasarkan nama), sehingga beberapa `tool_call`
+dalam satu langkah tetap terpasang ke kartu masing-masing tanpa spinner tertinggal atau
+duplikat. Riwayat hanya memakai teks asisten yang dibuat pada giliran berjalan.
 
 ---
 

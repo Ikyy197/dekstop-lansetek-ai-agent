@@ -132,4 +132,4 @@ perubahan bisa dibatalkan lewat git di folder workspace.
 
 **"Berapa lama membangunnya?"**
 Spike ini mencakup engine, agent loop, tool, dan UI — sekitar 20 file Dart,
-10 unit test, dan satu smoke test headless.
+20 unit test, dan satu smoke test headless.

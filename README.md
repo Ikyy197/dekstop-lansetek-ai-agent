@@ -48,24 +48,28 @@ lib/
     models/                     ModelsScreen (engine, daftar GGUF, parameter)
     settings/                   SettingsScreen (bahasa, max step, auto-approve, workspace)
 tool/probe.dart                 smoke test headless (tanpa build Flutter)
-test/tool_call_parser_test.dart unit test parser
+test/                           20 unit test (agent loop, chat controller,
+                                workspace tools, parser, default config)
 ```
 
 ### Keputusan desain penting
 
 1. **Native tool calling, bukan parsing teks.** Array `tools` (skema OpenAI)
-   dikirim ke `POST /v1/chat/completions`; llama-server dengan `--jinja`
-   (default) mengubahnya sesuai chat template model. Ini yang membuat SLM 3B
-   benar-benar memanggil tool. Parser teks tetap ada sebagai fallback.
+   dikirim ke `POST /v1/chat/completions`; `llama-server` (tanpa mengoper
+   `--jinja` eksplisit — dukungan chat template aktif secara default pada build
+   yang dipakai) mengubahnya menjadi native tool calling. Ini yang membuat SLM
+   3B benar-benar memanggil tool. Parser teks tetap ada sebagai fallback.
 2. **Hasil tool dikirim sebagai `role: "tool"` + `tool_call_id`**, mengikuti
    protokol OpenAI, bukan diselipkan ke `role: "user"`.
 3. **Streaming SSE** (`delta.content` + `delta.tool_calls` bertahap) — berbeda
    dari harness Python yang memakai `stream: false` per giliran.
 4. **Human-in-the-loop.** Tulis/edit/hapus/`run_command` memunculkan dialog
    persetujuan, kecuali `auto-approve` diaktifkan di Settings.
-5. **Sandbox workspace.** Semua path di-resolve dan ditolak bila keluar dari
-   root workspace. Pola perintah berbahaya (`format`, `diskpart`, `rm -rf /`,
-   `del /s /q`, `mkfs`, …) diblokir sebelum eksekusi.
+5. **Sandbox workspace.** Semua path dinormalisasi dan symlink/junction
+   di-resolve sebelum dicek terhadap root workspace; path yang keluar dari root
+   ditolak. Pola perintah berbahaya (`format`, `diskpart`, `rm -rf /`,
+   `del /s /q`, `mkfs`, …) diblokir sebelum eksekusi, dan `run_command` yang
+   melewati timeout 90 dtk membunuh seluruh process tree.
 6. **Layer core bebas Flutter**, sehingga bisa dijalankan headless lewat
    `dart run tool/probe.dart`.
 
@@ -113,15 +117,15 @@ flutter doctor -v
 Urutan pencarian binary (`EngineLocator.findBinary`):
 
 1. variabel lingkungan `LENSETEK_LLAMA_SERVER`
-2. folder aplikasi (`./llama-server.exe` di samping .exe)
+2. folder aplikasi (`./llama-server.exe` di samping .exe, lalu `<folder exe>/bin`)
 3. `./bin/llama-server.exe`
 4. `~/.lensetek-agent/bin/llama-server.exe`
 5. `PATH`
 
 Pencarian model GGUF (`EngineLocator.findModels`, satu level per folder,
-`.gguf` ≥ 1 MB): folder dari path model terpilih, `./models`, folder kerja
-(`./`), `<folder exe>/models`, dan `~/.lensetek-agent`. (Env
-`LENSETEK_MODELS_DIR` belum dibaca kode.)
+`.gguf` ≥ 1 MB): env `LENSETEK_MODELS_DIR` (bila diset, **prioritas teratas**),
+folder dari path model terpilih, `./models`, folder kerja (`./`),
+`<folder exe>/models`, dan `~/.lensetek-agent`.
 
 Default yang dipakai saat ini:
 
@@ -198,14 +202,14 @@ Sudah ada:
   `write_or_edit_file`, `delete_file`, `run_command`
 - HITL approval + safety guard perintah
 - persistensi settings + auto-discovery binary/model
-- unit test parser + smoke test headless
+- unit test (20 test, 5 berkas) + smoke test headless
 
 Catatan kualitas model 3B (temuan saat uji end-to-end):
 
 - Model kadang menyalin sebagian system prompt ke dalam `content` file. Prompt
   sudah diperkeras (aturan #6: `content` hanya berisi teks yang diminta) dan
-  suhu diturunkan ke 0,2, tetapi pada model sekecil ini masih mungkin terjadi
-  sesekali.
+  suhu default 0,4 (dapat diubah di Models), tetapi pada model sekecil ini masih
+  mungkin terjadi sesekali.
 - Satu giliran tool-call bisa memakan puluhan detik bila model tidak
   mengeluarkan token berhenti lalu berhenti sendiri di `max_tokens`. Karena itu
   kartu tool muncul segera setelah nama tool terdeteksi (`tool_start`), supaya
