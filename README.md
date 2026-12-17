@@ -225,3 +225,19 @@ Belum (fase berikutnya, lihat `ANALISIS-KONVERSI-FLUTTER.md`):
 
 Catatan: `flutter_markdown` sudah discontinued di pub.dev; untuk produksi
 migrasikan ke `flutter_markdown_plus` (API kompatibel).
+
+---
+
+## Presentasi proyek
+
+Materi presentasi singkat (11 slide, 5–7 menit) ada di `docs/presentation/`:
+
+| Berkas | Isi |
+|---|---|
+| `Lensetek-Edge-AI-Desktop.pptx` | deck siap pakai |
+| `build_deck.py` | generator deck (`python build_deck.py`) |
+| `preview_deck.py` | renderer PNG per slide untuk QA (`python preview_deck.py`) |
+| `preview/` | hasil render preview (bukan pengganti PowerPoint) |
+| `PRESENTASI.md` | kerangka tiap slide + catatan pembicara + antisipasi pertanyaan |
+| `assets/` | screenshot aplikasi yang dipakai di deck |
+
